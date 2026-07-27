@@ -3,6 +3,7 @@ import httpx
 import time
 import logging
 import asyncio
+import os
 from typing import List, Dict, Any, AsyncGenerator, Optional
 
 logger = logging.getLogger(__name__)
@@ -21,7 +22,9 @@ class PuterBridge:
         "grok-2", "grok-2-vision", "grok-3", "grok-3-mini",
         "mistral-large-latest", "mistral-small-latest",
         "qwen-2.5-72b-instruct", "qwen-2.5-coder-32b-instruct",
-        "llama-3.1-405b-instruct", "llama-3.3-70b-instruct"
+        "llama-3.1-405b-instruct", "llama-3.3-70b-instruct",
+        # Z.ai GLM 系列（driver 名待实测确认，见 GLM_DRIVER）
+        "z-ai/glm-5.2", "z-ai/glm-5.1", "z-ai/glm-5-turbo", "z-ai/glm-4.7-flash",
     ]
     
     IMAGE_MODELS = ["gpt-image-1"]
@@ -29,8 +32,13 @@ class PuterBridge:
     DEFAULT_CHAT_MODEL = "gpt-4o-mini"
     DEFAULT_IMAGE_MODEL = "gpt-image-1"
 
+    # GLM 的 Puter driver 名未知，先用 zai；可通过环境变量 PUTER_GLM_DRIVER 覆盖。
+    GLM_DRIVER = os.environ.get("PUTER_GLM_DRIVER", "zai")
+
     @staticmethod
     def _get_driver_from_model(model: str) -> str:
+        if model.startswith("z-ai/") or model.startswith("glm"):
+            return PuterBridge.GLM_DRIVER
         if model.startswith(("gpt", "o1", "o3", "o4")): return "openai-completion"
         if model.startswith("claude"): return "claude"
         if model.startswith("gemini"): return "gemini"
@@ -46,6 +54,100 @@ class PuterBridge:
             "Referer": "https://docs.puter.com/",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         }
+
+    # ---- 中性内部事件流 ----
+    # 把 Puter 上游 NDJSON 解析成与下游格式无关的内部事件 dict，
+    # 供 OpenAI / Anthropic 翻译层各自包装。
+    # 事件类型:
+    #   {"kind":"text","text":"..."}              文本增量
+    #   {"kind":"tool_call","index":N,"id":...,"name":...,"arguments":...}  工具调用(若上游支持)
+    #   {"kind":"error","message":"..."}          上游错误
+    #   {"kind":"done"}                           流结束
+    @classmethod
+    async def iter_internal_events(cls, request_data: Dict[str, Any], token: str) -> AsyncGenerator[Dict[str, Any], None]:
+        if not token:
+            yield {"kind": "error", "message": "No available account token"}
+            return
+
+        model = request_data.get("model", cls.DEFAULT_CHAT_MODEL)
+        args = {
+            "messages": request_data.get("messages", []),
+            "model": model,
+            "stream": True
+        }
+        # OpenAI 风格 tools 透传给上游（各 driver 自行决定是否消费）
+        if request_data.get("tools"):
+            args["tools"] = request_data["tools"]
+        if request_data.get("tool_choice") is not None:
+            args["tool_choice"] = request_data["tool_choice"]
+
+        payload = {
+            "interface": "puter-chat-completion",
+            "driver": cls._get_driver_from_model(model),
+            "test_mode": False,
+            "method": "complete",
+            "args": args,
+            "auth_token": token
+        }
+
+        async with httpx.AsyncClient() as client:
+            try:
+                async with client.stream("POST", cls.UPSTREAM_URL, json=payload, headers=cls._create_upstream_headers(), timeout=300.0) as response:
+                    if response.status_code != 200:
+                        error_text = await response.aread()
+                        logger.error(f"Upstream error: {response.status_code} - {error_text}")
+                        yield {"kind": "error", "message": f"Upstream error: {response.status_code} - {error_text.decode('utf-8', errors='replace')[:500]}"}
+                        return
+
+                    async for line in response.aiter_lines():
+                        if not line or not line.strip():
+                            continue
+                        try:
+                            data = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+
+                        logger.info(f"Puter Raw Chunk: {str(data)[:300]}")
+
+                        # 上游错误
+                        if isinstance(data, dict) and (data.get("error") or data.get("success") is False):
+                            msg = data.get("error") or data.get("message") or "Unknown upstream error"
+                            yield {"kind": "error", "message": str(msg)}
+                            return
+
+                        if not isinstance(data, dict):
+                            continue
+
+                        ev_type = data.get("type")
+                        # 文本增量
+                        if ev_type == "text" and isinstance(data.get("text"), str):
+                            yield {"kind": "text", "text": data["text"]}
+                            continue
+                        # tool call（部分 driver 可能以这种形状返回）
+                        if ev_type in ("tool_use", "tool_call", "function_call"):
+                            yield {
+                                "kind": "tool_call",
+                                "index": data.get("index", 0),
+                                "id": data.get("id"),
+                                "name": data.get("name") or (data.get("function") or {}).get("name"),
+                                "arguments": data.get("arguments") or (data.get("function") or {}).get("arguments") or "",
+                            }
+                            continue
+                        # OpenAI 流式 tool_calls delta 形状兼容
+                        if ev_type == "tool_call_delta":
+                            yield {
+                                "kind": "tool_call",
+                                "index": data.get("index", 0),
+                                "id": data.get("id"),
+                                "name": data.get("name"),
+                                "arguments": data.get("arguments") or "",
+                            }
+                            continue
+
+                    yield {"kind": "done"}
+            except httpx.HTTPError as e:
+                logger.error(f"Upstream HTTP error: {e}")
+                yield {"kind": "error", "message": str(e)}
 
     @classmethod
     async def chat_completion_stream(cls, request_data: Dict[str, Any], token: str) -> AsyncGenerator[str, None]:

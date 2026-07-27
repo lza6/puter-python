@@ -1,0 +1,11 @@
+venv/
+__pycache__/
+*.pyc
+puter.db
+puter.db-journal
+data/accounts/*/cookies/
+data/accounts/*/cache/
+data/accounts/*/logs/
+playwright_user_data/
+_*.py
+.env

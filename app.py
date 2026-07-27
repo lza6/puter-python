@@ -30,6 +30,7 @@ from models import Account, AppConfig, BrowserSession
 import schemas
 import services
 import providers
+import anthropic_provider
 
 app = FastAPI(title=settings.app_name, version=settings.app_version)
 
@@ -49,6 +50,9 @@ app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 # 初始化数据库
 create_tables()
+
+# 注册 Anthropic Messages API 路由(/v1/messages)
+anthropic_provider.register_anthropic_routes(app, get_db)
 
 # 确保数据目录存在
 from config import settings
